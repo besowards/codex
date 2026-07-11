@@ -21,6 +21,7 @@ const DEFAULT_CACHE_DIR_NAME = "openai-docs-cache";
 const CACHE_FILE_NAME = "codex-manual.md";
 const OUTLINE_FILE_NAME = "codex-manual.outline.md";
 const HASH_HEADER = "x-content-sha256";
+const ETAG_HEADER = "etag";
 const USER_AGENT = "codex-openai-docs";
 const execFileAsync = promisify(execFile);
 
@@ -31,7 +32,10 @@ class ManualFetchError extends Error {
   }
 }
 
-const sha256 = (value) => createHash("sha256").update(value).digest("hex");
+const hashValue = (value, algorithm) =>
+  createHash(algorithm).update(value).digest("hex");
+
+const sha256 = (value) => hashValue(value, "sha256");
 
 const withTimeout = async (promiseFactory, timeoutMs) => {
   const controller = new AbortController();
@@ -213,13 +217,46 @@ const requestManual = async (url, { cacheDir, method, timeoutMs }) => {
   });
 };
 
-const readHeaderSha = (response) => {
-  const value = response.headers.get(HASH_HEADER);
-  if (!value || !/^[a-f0-9]{64}$/i.test(value)) {
-    throw new ManualFetchError(`Manual response is missing ${HASH_HEADER}.`);
+const readIntegrityValidator = (response) => {
+  const headerSha256 = response.headers.get(HASH_HEADER);
+  if (headerSha256 !== null) {
+    if (!/^[a-f0-9]{64}$/i.test(headerSha256)) {
+      throw new ManualFetchError(
+        `Manual response has an invalid ${HASH_HEADER}.`
+      );
+    }
+    return {
+      algorithm: "sha256",
+      header: HASH_HEADER,
+      value: headerSha256.toLowerCase(),
+    };
   }
-  return value.toLowerCase();
+
+  // The terminal manual response may omit x-content-sha256. Accept an ETag
+  // only when it encodes a body checksum, then verify that checksum below.
+  const etag = response.headers.get(ETAG_HEADER);
+  const etagMatch = /^(?:W\/)?"([a-f0-9]{32})"$/i.exec(etag?.trim() ?? "");
+  if (!etagMatch) {
+    throw new ManualFetchError(
+      `Manual response is missing a supported integrity validator (${HASH_HEADER} or a quoted 32-hex ETag).`
+    );
+  }
+  return {
+    algorithm: "md5",
+    header: ETAG_HEADER,
+    value: etagMatch[1].toLowerCase(),
+  };
 };
+
+const integrityValidatorsMatch = (left, right) =>
+  left.algorithm === right.algorithm && left.value === right.value;
+
+const integrityStatus = (integrity) => ({
+  headerSha256: integrity.header === HASH_HEADER ? integrity.value : null,
+  integrityHeader: integrity.header,
+  integrityAlgorithm: integrity.algorithm,
+  integrityValue: integrity.value,
+});
 
 const nearestExistingParent = async (target) => {
   let current = target;
@@ -382,10 +419,11 @@ const formatResult = ({ status, outlineText }) =>
     outlineText,
   ].join("\n");
 
-const readCachedManual = async (cacheDir, expectedSha256) => {
+const readCachedManual = async (cacheDir, expectedIntegrity) => {
   try {
     const manual = await readFile(cacheFilePath(cacheDir), "utf8");
-    return sha256(manual) === expectedSha256 ? manual : null;
+    const actual = hashValue(manual, expectedIntegrity.algorithm);
+    return actual === expectedIntegrity.value ? manual : null;
   } catch {
     return null;
   }
@@ -423,23 +461,27 @@ const fetchCodexManual = async ({
     method: "HEAD",
     timeoutMs,
   });
-  const expectedSha256 = readHeaderSha(headResponse);
+  const expectedIntegrity = readIntegrityValidator(headResponse);
   const manualPath = cacheFilePath(resolvedCacheDir);
   const outlinePath = outlineFilePath(resolvedCacheDir);
   const checkedAt = new Date().toISOString();
 
-  const cachedManual = await readCachedManual(resolvedCacheDir, expectedSha256);
+  const cachedManual = await readCachedManual(
+    resolvedCacheDir,
+    expectedIntegrity
+  );
   if (cachedManual !== null) {
     const outline = buildOutline(cachedManual);
     const outlineText = outlineMarkdown(outline);
+    const cachedManualSha256 = sha256(cachedManual);
     await writeOutline(resolvedCacheDir, outlineText);
 
     return {
       outlineText,
       status: {
         manualUrl,
-        headerSha256: expectedSha256,
-        fetchedManualSha256: expectedSha256,
+        ...integrityStatus(expectedIntegrity),
+        fetchedManualSha256: cachedManualSha256,
         manualHashMatches: true,
         cacheStatus: "hit",
         cacheDir: resolvedCacheDir,
@@ -457,19 +499,23 @@ const fetchCodexManual = async ({
     method: "GET",
     timeoutMs,
   });
-  const getHeaderSha256 = readHeaderSha(getResponse);
-  if (getHeaderSha256 !== expectedSha256) {
+  const getIntegrity = readIntegrityValidator(getResponse);
+  if (!integrityValidatorsMatch(getIntegrity, expectedIntegrity)) {
     throw new ManualFetchError(
-      `${HASH_HEADER} changed between HEAD and GET for ${manualUrl}.`
+      `Manual integrity validator changed between HEAD and GET for ${manualUrl}.`
     );
   }
 
   const manualText = await getResponse.text();
   const actualSha256 = sha256(manualText);
-  const manualHashMatches = actualSha256 === expectedSha256;
+  const actualIntegrityValue = hashValue(
+    manualText,
+    expectedIntegrity.algorithm
+  );
+  const manualHashMatches = actualIntegrityValue === expectedIntegrity.value;
   if (!manualHashMatches) {
     throw new ManualFetchError(
-      `${HASH_HEADER} did not match the fetched manual body for ${manualUrl}.`
+      `${expectedIntegrity.header} (${expectedIntegrity.algorithm}) did not match the fetched manual body for ${manualUrl}.`
     );
   }
 
@@ -482,7 +528,7 @@ const fetchCodexManual = async ({
     outlineText,
     status: {
       manualUrl,
-      headerSha256: expectedSha256,
+      ...integrityStatus(expectedIntegrity),
       fetchedManualSha256: actualSha256,
       manualHashMatches,
       cacheStatus: "updated",
